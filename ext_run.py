@@ -33,6 +33,7 @@ ap.add_argument("--seeds", type=int, nargs="+", default=[0, 1, 2, 3, 4])
 ap.add_argument("--methods", nargs="+", default=["random", "ga", "cmaes", "abc_v1", "abc_v2",
                                                   "probe_mckp", "fisher_mckp"])
 ap.add_argument("--evals", type=int, default=300)
+ap.add_argument("--runs_file", default="runs.jsonl")
 ap.add_argument("--calib", type=int, default=512)
 ap.add_argument("--llm_calib_seqs", type=int, default=8)
 ap.add_argument("--llm_test_blocks", type=int, default=128)
@@ -43,6 +44,7 @@ import torch
 import torch.nn as nn
 
 import v2_search as S
+import v2_search_extra as S2
 from ext_engine import TorchQuantEvaluator, group_asymmetric, per_channel_symmetric
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
@@ -383,7 +385,7 @@ def main():
           + f" setup {time.time() - t0:.0f}s", flush=True)
     delta = np.array(st["delta"])
     s_top = float(st["score_top"])
-    runs_p = os.path.join(OUT, "runs.jsonl")
+    runs_p = os.path.join(OUT, args.runs_file)
     done = set()
     if os.path.exists(runs_p):
         for line in open(runs_p):
@@ -391,14 +393,14 @@ def main():
             done.add((r["method"], round(r["budget"], 4), r["seed"]))
     for B in args.budgets:
         for method in args.methods:
-            for seed in ([0] if method.endswith("mckp") else args.seeds):
+            for seed in ([0] if method in ("probe_mckp", "fisher_mckp") else args.seeds):
                 if (method, round(B, 4), seed) in done:
                     continue
                 rng = np.random.RandomState(1000 * seed + 7)
                 np.random.seed(1000 * seed + 7)
                 oracle = S.Oracle(ev.score, cost, B, args.evals)
                 t1 = time.time()
-                if method in ("abc_v2", "probe_mckp"):
+                if method == "probe_mckp" or S2.needs_probes(method):
                     base = np.full(L, top, dtype=np.int64)
                     items = [(base, s_top)]
                     for i in range(L):
@@ -411,7 +413,10 @@ def main():
                         oracle.history.append((c, a))
                         oracle.n += 1
                         oracle.trace.append(oracle.best_acc)
-                if method == "random":
+                if S2.handles(method):
+                    om = np.array(st["fisher_trace"])[:, None] * np.array(st["weight_qerr"])
+                    S2.run(method, oracle, L, rng, seed, s_top, delta, fisher_omega=om)
+                elif method == "random":
                     S.run_random(oracle, L, rng)
                 elif method == "ga":
                     S.run_ga(oracle, L, rng)

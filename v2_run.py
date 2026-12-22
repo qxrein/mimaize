@@ -38,6 +38,7 @@ if args.device == "cpu":
 
 import abc_q_core as q  # noqa: E402
 import v2_search as S  # noqa: E402
+import v2_search_extra as S2  # noqa: E402
 from v2_engine import BITS, FastEvaluator  # noqa: E402
 
 q.BACKBONE = args.backbone
@@ -126,7 +127,7 @@ def run_one(ev: FastEvaluator, st: dict, method: str, B: float, seed: int) -> di
     t0 = time.time()
     base_name = method
     kw = {}
-    if method.startswith("abc_v2"):
+    if method.startswith("abc_v2") and not S2.handles(method):
         base_name = "abc_v2"
         suffix = method[len("abc_v2"):]
         if suffix == "_noscreen":
@@ -146,7 +147,12 @@ def run_one(ev: FastEvaluator, st: dict, method: str, B: float, seed: int) -> di
         elif suffix:
             raise ValueError(method)
 
-    if base_name == "random":
+    if S2.handles(method):
+        if S2.needs_probes(method):
+            preload_probes()
+        omega = np.asarray(st["fisher_trace"])[:, None] * np.asarray(st["weight_qerr"])
+        S2.run(method, oracle, L, rng, seed, acc8, delta, fisher_omega=omega)
+    elif base_name == "random":
         S.run_random(oracle, L, rng)
     elif base_name == "ga":
         S.run_ga(oracle, L, rng)
