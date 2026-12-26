@@ -34,6 +34,7 @@ ap.add_argument("--methods", nargs="+", default=["random", "ga", "cmaes", "abc_v
                                                   "probe_mckp", "fisher_mckp"])
 ap.add_argument("--evals", type=int, default=300)
 ap.add_argument("--runs_file", default="runs.jsonl")
+ap.add_argument("--gptq_ram_gb", type=float, default=None)
 ap.add_argument("--calib", type=int, default=512)
 ap.add_argument("--llm_calib_seqs", type=int, default=8)
 ap.add_argument("--llm_test_blocks", type=int, default=128)
@@ -264,10 +265,44 @@ def build_gptq_cache(model, layers, bits, tr, nsamples=128, seqlen=512):
                 torch.mps.empty_cache()
             print(f"[gptq-cache] block {b_i + 1}/{len(blocks)}", flush=True)
     dt = layers[0][1].weight.dtype
+    # Host-RAM LRU cache of the GPTQ layers: re-reading every changed layer from disk made each
+    # evaluation of a configuration far from the current one (GA crossover, knapsack jumps) slow.
+    # Loaded tensors are identical, so results do not change; only speed does.
+    import collections
+    mem = collections.OrderedDict()
+    used = [0]
+    limit = _ram_budget()
+    print(f"[gptq-cache] host RAM cache up to {limit / 2**30:.1f} GB", flush=True)
 
     def qweight(i, b):
-        return torch.load(fn(i, int(b)), map_location="cpu", mmap=True).to(DEV, dtype=dt)
+        key = (i, int(b))
+        t = mem.get(key)
+        if t is None:
+            t = torch.load(fn(i, int(b)), map_location="cpu")
+            nb = t.numel() * t.element_size()
+            if nb <= limit:
+                while mem and used[0] + nb > limit:
+                    _, old = mem.popitem(last=False)
+                    used[0] -= old.numel() * old.element_size()
+                mem[key] = t
+                used[0] += nb
+        else:
+            mem.move_to_end(key)
+        return t.to(DEV, dtype=dt)
     return qweight
+
+
+def _ram_budget() -> int:
+    """Bytes of host RAM the GPTQ layer cache may use: --gptq_ram_gb, else half of the memory
+    available now (Linux) minus 1 GB, else 2 GB."""
+    if args.gptq_ram_gb is not None:
+        return int(args.gptq_ram_gb * 2**30)
+    try:
+        with open("/proc/meminfo") as fh:
+            avail = next(int(l.split()[1]) * 1024 for l in fh if l.startswith("MemAvailable"))
+        return max(0, int(0.5 * avail) - 2**30)
+    except (OSError, StopIteration):
+        return 2 * 2**30
 
 
 def setup_llm():

@@ -32,6 +32,19 @@ BITS = np.array([2, 4, 8], dtype=np.int64)
 BIT_IDX = {2: 0, 4: 1, 8: 2}
 
 
+_LUT = [None, None]
+
+
+def bit_index(cfg: np.ndarray) -> np.ndarray:
+    """Vectorised BIT_IDX lookup (follows the module-level BITS/BIT_IDX, which callers may override)."""
+    if _LUT[0] is not BIT_IDX:
+        lut = np.full(max(BIT_IDX) + 1, -1, dtype=np.int64)
+        for b, j in BIT_IDX.items():
+            lut[b] = j
+        _LUT[0], _LUT[1] = BIT_IDX, lut
+    return _LUT[1][np.asarray(cfg, dtype=np.int64)]
+
+
 # ============================================================================ budgeted oracle
 class BudgetExhausted(Exception):
     pass
@@ -54,7 +67,7 @@ class Oracle:
         self.history: List[Tuple[np.ndarray, float]] = []
 
     def bops(self, cfg: np.ndarray) -> float:
-        return float(self.cost[np.arange(len(cfg)), [BIT_IDX[int(b)] for b in cfg]].sum())
+        return float(self.cost[np.arange(len(cfg)), bit_index(cfg)].sum())
 
     def feasible(self, cfg: np.ndarray) -> bool:
         return self.bops(cfg) <= self.B + 1e-12
@@ -96,18 +109,19 @@ def random_repair(cfg: np.ndarray, oracle: Oracle, rng: np.random.RandomState) -
 
 def surrogate_repair(cfg: np.ndarray, oracle: Oracle, w: np.ndarray, frozen: Optional[int] = None) -> np.ndarray:
     """Lower the layer with the smallest predicted accuracy loss per BOP saved until feasible."""
+    # vectorised; same arithmetic and tie-breaking (first index of the minimum) as a scan over layers
     c = cfg.copy()
+    ar = np.arange(len(c))
     while not oracle.feasible(c):
-        best, bi = np.inf, -1
-        for i in range(len(c)):
-            j = BIT_IDX[int(c[i])]
-            if j == 0 or i == frozen:
-                continue
-            dloss = w[i, j - 1] - w[i, j]
-            dsave = oracle.cost[i, j] - oracle.cost[i, j - 1]
-            r = dloss / max(dsave, 1e-12)
-            if r < best:
-                best, bi = r, i
+        j = bit_index(c)
+        jm = np.maximum(j - 1, 0)
+        r = (w[ar, jm] - w[ar, j]) / np.maximum(oracle.cost[ar, j] - oracle.cost[ar, jm], 1e-12)
+        r[(j == 0) | np.isnan(r)] = np.inf
+        if frozen is not None:
+            r[frozen] = np.inf
+        bi = int(np.argmin(r))
+        if not r[bi] < np.inf:
+            bi = -1
         if bi < 0:
             if frozen is not None:
                 frozen = None
@@ -119,22 +133,20 @@ def surrogate_repair(cfg: np.ndarray, oracle: Oracle, w: np.ndarray, frozen: Opt
 
 def surrogate_fill(cfg: np.ndarray, oracle: Oracle, w: np.ndarray, frozen: Optional[int] = None) -> np.ndarray:
     """Spend leftover budget: raise the layer with best predicted gain per BOP while feasible."""
+    # vectorised; same arithmetic and tie-breaking (first index of the maximum) as a scan over layers
     c = cfg.copy()
+    ar = np.arange(len(c))
     slack = oracle.B - oracle.bops(c)
     while True:
-        best, bi = 0.0, -1
-        for i in range(len(c)):
-            j = BIT_IDX[int(c[i])]
-            if j == 2 or i == frozen:
-                continue
-            dcost = oracle.cost[i, j + 1] - oracle.cost[i, j]
-            if dcost > slack:
-                continue
-            gain = w[i, j] - w[i, j + 1]
-            r = gain / max(dcost, 1e-12)
-            if r > best:
-                best, bi = r, i
-        if bi < 0:
+        j = bit_index(c)
+        jp = np.minimum(j + 1, 2)
+        dcost = oracle.cost[ar, jp] - oracle.cost[ar, j]
+        r = (w[ar, j] - w[ar, jp]) / np.maximum(dcost, 1e-12)
+        r[(j == 2) | (dcost > slack) | np.isnan(r)] = -np.inf
+        if frozen is not None:
+            r[frozen] = -np.inf
+        bi = int(np.argmax(r))
+        if not r[bi] > 0.0:
             break
         j = BIT_IDX[int(c[bi])]
         slack -= oracle.cost[bi, j + 1] - oracle.cost[bi, j]

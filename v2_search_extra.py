@@ -105,6 +105,14 @@ def bn_move(c: np.ndarray, oracle: S.Oracle, w: np.ndarray, rng) -> np.ndarray:
     return project(n, oracle, w, frozen=d)
 
 
+def fresh(w, oracle: S.Oracle, rng, level: int) -> np.ndarray:
+    """A new candidate after a stall: knapsack solutions of increasingly perturbed surrogates
+    (noise 0.5, 1, 2), then a random feasible configuration."""
+    if level < 3:
+        return perturbed_mckp(w, oracle, rng, 0.5 * 2 ** level)
+    return S.random_repair(rng.choice(S.BITS, size=len(w)), oracle, rng)
+
+
 def _seed_population(w0, oracle, rng, pop, noise=0.5):
     P = [perturbed_mckp(w0, oracle, rng, 0.0)]
     while len(P) < pop:
@@ -137,6 +145,7 @@ def run_ga_family(oracle: S.Oracle, L: int, rng, acc_top: float, delta: np.ndarr
         P = _seed_population(sur.w, oracle, rng, pop)
         F = [oracle(c) for c in P]
         refit()
+        stall = 0
         while True:
             n0 = oracle.n
             order = np.argsort(F)[::-1]
@@ -166,9 +175,10 @@ def run_ga_family(oracle: S.Oracle, L: int, rng, acc_top: float, delta: np.ndarr
                     if f > F[b]:
                         P[b], F[b] = n, f
             refit()
-            if oracle.n == n0:  # population converged onto cached points: inject fresh knapsack seeds
+            stall = stall + 1 if oracle.n == n0 else 0
+            if stall:  # population converged onto evaluated points: inject fresh, escalating seeds
                 for k in range(elite, pop):
-                    P[k] = perturbed_mckp(sur.w, oracle, rng, 0.5)
+                    P[k] = fresh(sur.w, oracle, rng, min(stall - 1 + k % 2, 3))
                 F = [oracle(c) for c in P]
     except S.BudgetExhausted:
         pass
@@ -196,7 +206,7 @@ def run_cmaes_seed(oracle: S.Oracle, L: int, rng, seed: int, acc_top: float, del
                 es.tell(Z, [-oracle(project(to_cfg(np.asarray(z)), oracle, w0)) for z in Z])
                 idle = idle + 1 if oracle.n == n0 else 0
             restarts += 1
-            x0 = np.array([S.BIT_IDX[int(b)] for b in perturbed_mckp(w0, oracle, rng, 0.5)], dtype=float)
+            x0 = np.array([S.BIT_IDX[int(b)] for b in fresh(w0, oracle, rng, min(restarts - 1, 3))], dtype=float)
     except S.BudgetExhausted:
         pass
 
@@ -212,8 +222,10 @@ def run_itmckp(oracle: S.Oracle, L: int, rng, acc_top: float, delta: np.ndarray,
             while c.tobytes() in oracle.cache and tries < 20:
                 c = perturbed_mckp(sur.w, oracle, rng, noise)
                 tries += 1
-            if c.tobytes() in oracle.cache:
-                c = bn_move(oracle.best_cfg if oracle.best_cfg is not None else c, oracle, sur.w, rng)
+            level = 1
+            while c.tobytes() in oracle.cache:
+                c = fresh(sur.w, oracle, rng, min(level, 3))
+                level += 1
             oracle(c)
     except S.BudgetExhausted:
         pass
@@ -251,6 +263,10 @@ def run_bo_ts(oracle: S.Oracle, L: int, rng, acc_top: float, delta: np.ndarray) 
                 wmu[:, :_top()] = mu.reshape(L, _top())
                 c = bn_move(oracle.best_cfg if oracle.best_cfg is not None else S.mckp(wmu, oracle.cost, oracle.B),
                             oracle, wmu, rng)
+                level = 0
+                while c.tobytes() in oracle.cache:
+                    c = fresh(wmu, oracle, rng, min(level, 3))
+                    level += 1
             oracle(c)
             it += 1
     except S.BudgetExhausted:
@@ -309,8 +325,12 @@ def run_bo_gp(oracle: S.Oracle, L: int, rng, acc_top: float, delta: np.ndarray, 
                 if key not in oracle.cache and key not in seen:
                     seen.add(key)
                     cands.append(c)
-            if not cands:
-                cands = [perturbed_mckp(w0, oracle, rng, 1.0)]
+            level = 1
+            while not cands:
+                c = fresh(w0, oracle, rng, min(level, 3))
+                if c.tobytes() not in oracle.cache:
+                    cands = [c]
+                level += 1
             Ci = np.stack([idx(c) for c in cands])
             Ks = s2 * kern(Ci, Xi, state["ell"])
             mu = np.array([prior.predict(c) for c in cands]) + Ks @ al

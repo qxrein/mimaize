@@ -6,6 +6,9 @@ cd "$(dirname "$0")"
 PY=${PY:-.venv/bin/python}
 export TOKENIZERS_PARALLELISM=false
 L=results_ext/logs; mkdir -p $L
+exec 9>$L/revision_rtx.lock
+flock -n 9 || { echo "run_revision_rtx.sh is already running"; exit 1; }  # never two copies at once
+echo "start $(date '+%F %T')" >> $L/revision_rtx_starts.log
 declare -A NL=([opt125m]=72 [opt350m]=144 [qwen0.5b]=168 [llama3.2-1b]=112)
 NEW="ga_seed cmaes_seed sa_ga ma_ga bo_ts bo_gp itmckp"
 ABL="abc_v2_hc abc_v2_noshare abc_v2_fisher abc_v2_nolearn abc_v2_noknap abc_v2_noscreen"
